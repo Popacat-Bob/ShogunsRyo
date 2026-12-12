@@ -2,6 +2,7 @@ from pynput.keyboard import KeyCode
 from enum import Enum
 from pathlib import Path
 from datetime import datetime
+import re
 import time
 import tomllib
 import json
@@ -12,7 +13,7 @@ from shogunsryo.ptypes.Generic import Coords, Bbox
 from shogunsryo.DecisionModel import UnifiedDecisionModel
 
 DEFAULTS = Path(__file__).parent / "config" / "defaults.toml"
-
+CONTROLLER_CFG = Path(__file__).parent / "config" / "controller.json"
 
 
 class Verdict(Enum):
@@ -27,25 +28,44 @@ class Controller:
         dc: DocCore,
         pc: PC,
         umo: UnifiedDecisionModel,
-        refer_intents: set[str],
         path=DEFAULTS,
+        cfg_path=CONTROLLER_CFG,
     ):
         self.dc = dc
         self.pc = pc
         self.umo = umo
         self.enabled = False
-        self.refer_intents = refer_intents
+
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        self.step_delay: float = cfg["timing"]["step_delay"]
+        self.cycle_delay: float = cfg["timing"]["cycle_delay"]
+        self.interact_key = KeyCode.from_char(cfg["keys"]["interact"])
+
+        self.start_pt = Coords(*cfg["points"]["start_button"])
+        self.disable_pt = Coords(*cfg["points"]["disable_button"])
+
+        self.claim_pts = [
+            {
+                True: Coords(*b["true"]),
+                False: Coords(*b["false"]),
+            }
+            for b in cfg["claim_buttons"]
+        ]
+        self.verdict_pts = {
+            Verdict[name]: Coords(*pt)
+            for name, pt in cfg["verdict_buttons"].items()
+        }
+
+        self.success_strings: set[str] = set(cfg["success_strings"])
 
         self.log_dir = Path(__file__).parent / "log"
-        self.log_dir.mkdir(
-            parents=True,
-            exist_ok=True
-        )
+        self.log_dir.mkdir(parents=True, exist_ok=True)
 
-        log_file = self.log_dir / "logs.jsonl"
-
-        if log_file.exists():
-            log_file.unlink()
+        self.log_file = self.log_dir / cfg["log"]["file"]
+        if self.log_file.exists():
+            self.log_file.unlink()
 
         with open(path, "rb") as f:
             data = tomllib.load(f)
@@ -57,15 +77,15 @@ class Controller:
             ]
         )
 
-    def log(
-        self,
-        docFrame,
-        claims,
-        verdict,
-        ltype, 
-    ):
-        log_file = self.log_dir / "logs.jsonl"
+    @staticmethod
+    def _norm(s: str) -> str:
+        """Lowercase and keep letters only, so spacing/punctuation OCR glitches don't matter."""
+        return re.sub(r"[^a-z]", "", s.lower())
 
+    def _sleep(self):
+        time.sleep(self.step_delay)
+
+    def log(self, docFrame, claims, verdict, ltype):
         entry = {
             "timestamp": datetime.now().isoformat(),
             "log_type": str(ltype),
@@ -74,43 +94,8 @@ class Controller:
             "docFrame": docFrame,
         }
 
-        with open(
-            log_file,
-            "a",
-            encoding="utf-8"
-        ) as f:
-            f.write(
-                json.dumps(
-                    entry,
-                    ensure_ascii=False
-                ) + "\n"
-            )
-
-    def determine_verdict(
-        self,
-        docFrame,
-        claims
-    ) -> Verdict:
-        if not all(claims):
-            return Verdict.REJECT
-
-        intent = (
-            docFrame["Letter"]["Intent"]
-            .strip()
-            .lower()
-        )
-
-        # Handle common OCR truncation.
-        match intent: 
-            case "wants a domain boundary resto":
-                intent = "wants a domain boundary restored"
-            case "wants a priest appointedto the temple":
-                intent = "wants a priest appointed to the temple"
-
-        if intent in self.refer_intents:
-            return Verdict.REFER
-
-        return Verdict.ACCEPT
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def isSuccess(self) -> bool:
         res_img = self.dc.SC.screenshot(self.resf)
@@ -118,81 +103,21 @@ class Controller:
         res_str = self.dc.extractField(
             self.dc.SC.toArray(res_img)
         ).strip().upper()
-        
-        success_strings = {"EARNED", "EARED"}
-        decomp = set(res_str.split())
 
         print(res_str)
 
-        for s in success_strings:
-            if s in decomp: return True
+        return bool(self.success_strings & set(res_str.split()))
 
-        return False
-
-    def answer(
-        self,
-        b0: bool,
-        b1: bool,
-        b2: bool,
-        v: Verdict
-    ):
+    def answer(self, claims: list[bool], v: Verdict):
         print("INFO: Commenced Answering")
 
-        if b0:
-            self.pc.move_to(
-                Coords(1329, 664)
-            )
-        else:
-            self.pc.move_to(
-                Coords(1227, 664)
-            )
-        
-        time.sleep(0.2)
-        self.pc.click()
-        time.sleep(0.2)
+        for value, pts in zip(claims, self.claim_pts):
+            self.pc.move_to(pts[bool(value)])
+            self._sleep()
+            self.pc.click()
+            self._sleep()
 
-        if b1:
-            self.pc.move_to(
-                Coords(1333, 703)
-            )
-        else:
-            self.pc.move_to(
-                Coords(1227, 703)
-            )
-
-        time.sleep(0.2)
-        self.pc.click()
-        time.sleep(0.2)
-
-        if b2:
-            self.pc.move_to(
-                Coords(1333, 741)
-            )
-        else:
-            self.pc.move_to(
-                Coords(1227, 741)
-            )
-
-        time.sleep(0.2)
-        self.pc.click()
-        time.sleep(0.2)
-
-        match v:
-            case Verdict.ACCEPT:
-                self.pc.move_to(
-                    Coords(681, 794)
-                )
-
-            case Verdict.REJECT:
-                self.pc.move_to(
-                    Coords(982, 794)
-                )
-
-            case Verdict.REFER:
-                self.pc.move_to(
-                    Coords(1243, 794)
-                )
-
+        self.pc.move_to(self.verdict_pts[v])
         self.pc.click()
 
     def toggle_enabled(self):
@@ -210,76 +135,41 @@ class Controller:
 
             print("INFO: Attempted to commence.")
 
-            time.sleep(0.2)
-
-            self.pc.ktap(
-                KeyCode.from_char("e")
-            )
-
-            time.sleep(0.2)
-
-            self.pc.move_to(
-                Coords(1358, 794)
-            )
-
-            time.sleep(0.2)
+            self._sleep()
+            self.pc.ktap(self.interact_key)
+            self._sleep()
+            self.pc.move_to(self.start_pt)
+            self._sleep()
             self.pc.click()
-
-            time.sleep(0.2)
+            self._sleep()
 
         docFrame = self.dc.getDocJson()
-
+        print(docFrame)
         try:
             docData = json.loads(docFrame)
-
-            claims = json.loads(self.umo.request(docData))
+            result = json.loads(self.umo.request(docData))
 
             claim_values = [
-                claims["claim1"],
-                claims["claim2"],
-                claims["claim3"],
+                result["claim1"],
+                result["claim2"],
+                result["claim3"],
             ]
+            verdict = Verdict[str(result["verdict"]).strip().upper()]
 
-            verdict = self.determine_verdict(
-                docData,
-                claim_values
-            )
+            print(f"CLAIMS: {claim_values} | VERDICT: {verdict.name}")
 
-            print(
-                f"CLAIMS: {claim_values} | "
-                f"VERDICT: {verdict.name}"
-            )
-
-            self.answer(
-                claims["claim1"],
-                claims["claim2"],
-                claims["claim3"],
-                verdict
-            )
-
-            time.sleep(0.2)
+            self.answer(claim_values, verdict)
+            self._sleep()
 
             if not self.isSuccess():
-                self.log(
-                    docData,
-                    claim_values,
-                    verdict,
-                    "Error"
-                    )
+                self.log(docData, claim_values, verdict, "Error")
 
         except Exception as e:
+            print(f"ERROR: {e}\nDISABLING")
 
-            print(
-                f"ERROR: {e}\n"
-                "DISABLING"
-            )
-
-            self.pc.move_to(
-                Coords(1408, 857)
-            )
-
-            time.sleep(0.2)
+            self.pc.move_to(self.disable_pt)
+            self._sleep()
             self.pc.click()
             self.enabled = False
 
-        time.sleep(6)
+        time.sleep(self.cycle_delay)

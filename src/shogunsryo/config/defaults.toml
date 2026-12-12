@@ -1,18 +1,59 @@
 [Screen]
-resolution = [1920, 1080]
-aspect_ratio = [16, 9]
+resolution = [
+    1920,
+    1080,
+]
+aspect_ratio = [
+    16,
+    9,
+]
 
-[Frames] # [x1, y1, x2, y2]
-verify_frame = [553, 356, 607, 370]
-narrative = [542, 390, 942, 591]
-misc_details = [967, 380, 1391, 604]
-questions = [522, 642, 1396, 761]
-result = [1180, 619, 1401, 637]
+[Frames]
+verify_frame = [
+    520,
+    283,
+    572,
+    306,
+]
+narrative = [
+    518,
+    352,
+    931,
+    650,
+]
+misc_details = [
+    944,
+    349,
+    1466,
+    529,
+]
+questions = [
+    932,
+    534,
+    1343,
+    723,
+]
+result = [
+    951,
+    723,
+    1330,
+    793,
+]
 
-[Points] # [x, y]
-start_button = [1358, 784]
-grant = [669, 796]
-deny = [954, 798]
-refer = [1248, 793]
-
-
+[Points]
+start_button = [
+    1358,
+    784,
+]
+grant = [
+    669,
+    796,
+]
+deny = [
+    954,
+    798,
+]
+refer = [
+    1248,
+    793,
+]

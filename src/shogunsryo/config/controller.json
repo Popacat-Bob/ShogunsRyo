@@ -1,0 +1,39 @@
+{
+  "timing": {
+    "step_delay": 0.2,
+    "cycle_delay": 6
+  },
+  "keys": {
+    "interact": "e"
+  },
+  "log": {
+    "file": "logs.jsonl"
+  },
+  "points": {
+    "start_button": [1341, 784],
+    "disable_button": [1460, 268]
+  },
+  "claim_buttons": [
+    {
+      "true": [1360, 565],
+      "false": [1423, 564]
+    },
+    {
+      "true": [1360, 619],
+      "false": [1426, 621]
+    },
+    {
+      "true": [1359, 678],
+      "false": [1425, 677]
+    }
+  ],
+  "verdict_buttons": {
+    "ACCEPT": [605, 691],
+    "REJECT": [739, 697],
+    "REFER": [879, 691]
+  },
+  "success_strings": [
+    "EARNED",
+    "EARED"
+  ]
+}

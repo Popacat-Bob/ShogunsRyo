@@ -12,7 +12,7 @@ class PC:
     '''
     A Process Controller meant for handling controls of a specific process
     '''
-    def __init__(self, pname: str = "sober", pclass: str = "sober"):
+    def __init__(self, pname: str = "mocktail", pclass: str = "mocktail"):
         self.pname = pname
         self.pclass = pclass 
         self.mouse = MController()
