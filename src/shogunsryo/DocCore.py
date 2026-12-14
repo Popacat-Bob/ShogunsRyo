@@ -15,10 +15,15 @@ DEFAULTS = Path(__file__).parent / "config" / "defaults.toml"
 OFFSETS = Path(__file__).parent / "config" / "offsets.json"
 TEST_DIR = Path(__file__).parent / "test/"
 TEST_DIR_S = f"{TEST_DIR}"
-SAVE_DEBUG_IMAGES = False  # True = write test_nar/test_q/test_md*.png like before
+SAVE_DEBUG_IMAGES = False  # True = write test_nar/test_q/test_md*.png
+DEBUG_PAGES = True         # True = print OCR lines + parsed tokens, and save the images too
 HEAD_RE = re.compile(r"^head:\s*(.+)$", re.I)
 HOUSES_RE = re.compile(r"(\d+)\s*houses", re.I)
-RYO_RE = re.compile(r"^(?:(?P<name>.+?)\s+)?(?P<color>[A-Za-z]+)\s+(?P<ryo>\d+)\s*Ryo$", re.I)
+# "Ryo" tolerates 1-2 misread letters (Rvo, Ryc, ...)
+RYO_RE = re.compile(
+    r"^(?:(?P<name>.+?)\s+)?(?P<color>[A-Za-z]+)\s+(?P<ryo>\d+)\s*R[a-z]{1,2}\.?$",
+    re.I,
+)
 
 DOMAIN_ORDER = [
     "Shisato", "Kotobe Street", "Farmers Bay",
@@ -199,7 +204,7 @@ class DocCore:
         return self._split_lines(self.extractField(self.SC.toArray(img)))
 
     def _shot(self, bbox, name: str):
-        if SAVE_DEBUG_IMAGES:
+        if SAVE_DEBUG_IMAGES or DEBUG_PAGES:
             return self.SC.screenshot(bbox, o_dir=TEST_DIR_S, file_name=name)
         return self.SC.screenshot(bbox)
 
@@ -217,6 +222,25 @@ class DocCore:
     def isReadingDocs(self):
         vf_img = self.SC.screenshot(self.vf)
         return self.extractField(self.SC.toArray(vf_img)).upper() == "LETTER"
+
+    @staticmethod
+    def _debug_dump(pages: list[list[str]], domains: dict):
+        for i, page in enumerate(pages):
+            print(f"--- misc_details page {i} (test_md{i}.png) ---")
+            for ln in page:
+                print(f"  {ln!r:60} -> {_tokens(ln)}")
+        missing = {
+            name: [k for k, v in d.items() if v is None]
+            for name, d in domains.items()
+            if any(v is None for v in d.values())
+        }
+        absent = [n for n in DOMAIN_ORDER if n not in domains]
+        if missing:
+            print(f"WARN: incomplete domains (missing fields): {missing}")
+        if absent:
+            print(f"WARN: domains never seen: {absent}")
+        if not missing and not absent:
+            print("DEBUG: all domains complete")
 
     def getDocJson(self):
         print("INFO: Commenced doc analysis")
@@ -245,11 +269,15 @@ class DocCore:
         narrative, questions, pages = all_lines[0], all_lines[1], all_lines[2:]
 
         # ---- 3. parse ----
+        domains = parse_domains(pages)
+        if DEBUG_PAGES:
+            self._debug_dump(pages, domains)
+
         doc = json.dumps(
             {
                 "narrative": narrative,
                 "meta": pages[0],
-                "domains": parse_domains(pages),
+                "domains": domains,
                 "questions": questions,
             },
             indent=2,
