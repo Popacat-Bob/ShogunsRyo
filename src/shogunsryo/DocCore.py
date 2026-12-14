@@ -220,8 +220,10 @@ class DocCore:
         return [self._split_lines(t) for t in texts]
 
     def isReadingDocs(self):
-        vf_img = self.SC.screenshot(self.vf)
-        return self.extractField(self.SC.toArray(vf_img)).upper() == "LETTER"
+        vf_img = self.SC.screenshot(self.vf, o_dir=TEST_DIR_S, file_name="test_vf")
+        text = self.extractField(self.SC.toArray(vf_img))
+        print(f"VF text: {text!r}")
+        return text.upper() == "LETTER"
 
     @staticmethod
     def _debug_dump(pages: list[list[str]], domains: dict):

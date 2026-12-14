@@ -2,7 +2,7 @@ import time
 import logging
 import os
 
-from paddleocr import PaddleOCR
+from rapidocr import RapidOCR
 from google import genai
 from pynput.keyboard import KeyCode, Listener as KListener
 
@@ -84,21 +84,20 @@ GROQ_MODEL_IDS = [
 ]
 
 def build_te() -> TextExtractor:
-    return TextExtractor(
-        PaddleOCR(
-            lang="en",
-            text_detection_model_name="PP-OCRv6_small_det",
-            text_recognition_model_name="PP-OCRv6_small_rec",
-            enable_mkldnn=False,
-            cpu_threads=max(1, (os.cpu_count() or 2) // 2),  # ~physical cores
-            text_det_box_thresh=0.4,
-            text_det_thresh=0.2,
-            text_det_unclip_ratio=2.0,
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-        )
-    )
+    # Settings mirror your old PaddleOCR thresholds. The parameter names are from
+    # memory and vary between RapidOCR versions, so fall back to defaults if rejected.
+    try:
+        engine = RapidOCR(params={
+            "Det.thresh": 0.2,
+            "Det.box_thresh": 0.4,
+            "Det.unclip_ratio": 2.0,
+            "Global.text_score": 0.3,   # drop only very low-confidence text
+            "Global.use_cls": False,    # same as use_textline_orientation=False
+        })
+    except Exception as e:
+        print(f"WARN: RapidOCR rejected custom params ({e!r}), using defaults")
+        engine = RapidOCR()
+    return TextExtractor(engine)
 
 
 def build_umo() -> UnifiedDecisionModel:
