@@ -1,4 +1,7 @@
 import time
+import logging
+import os
+
 from paddleocr import PaddleOCR
 from google import genai
 from pynput.keyboard import KeyCode, Listener as KListener
@@ -9,6 +12,9 @@ from shogunsryo.utils.ProcessControls import PC
 from shogunsryo.utils.ScreenCapture import ScreenCapture
 from shogunsryo.utils.TextExtractor import TextExtractor
 from shogunsryo.DecisionModel import GenAIModel, GroqModel, GenAIClient, GroqClient, UnifiedDecisionModel
+
+
+logging.basicConfig(level=logging.INFO)
 
 REFER_INTENTS = {
     "wants a samurai punished",
@@ -81,7 +87,10 @@ def build_te() -> TextExtractor:
     return TextExtractor(
         PaddleOCR(
             lang="en",
+            text_detection_model_name="PP-OCRv6_small_det",
+            text_recognition_model_name="PP-OCRv6_small_rec",
             enable_mkldnn=False,
+            cpu_threads=max(1, (os.cpu_count() or 2) // 2),  # ~physical cores
             text_det_box_thresh=0.4,
             text_det_thresh=0.2,
             text_det_unclip_ratio=2.0,

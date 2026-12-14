@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 from enum import Enum
 import json
 import copy
+import time
+import logging
 
 from openai import OpenAI
 from google.genai import Client as GenAIClient
@@ -11,13 +13,36 @@ from groq import Groq as GroqClient
 
 type ContentType = str | dict
 
+log = logging.getLogger(__name__)
+
 
 class STATUS(Enum):
     AVAILABLE = 0
-    EXHAUSTED = 1
-    TEMPORARILY_DOWN = 2
+    COOLING_DOWN = 1
 
 
+class Failure(Enum):
+    RATE_LIMITED = 0   # 429: wait it out
+    TRANSIENT = 1      # 5xx / network: short wait
+    OTHER = 2          # 400s, bad output: maybe just this input
+
+
+def classify(e: BaseException) -> tuple[Failure, float | None]:
+    code = getattr(e, "status_code", None) or getattr(e, "code", None)
+    if code == 429:
+        retry_after = None
+        headers = getattr(getattr(e, "response", None), "headers", None)
+        if headers:
+            try:
+                retry_after = float(headers.get("retry-after"))
+            except (TypeError, ValueError):
+                pass
+        return Failure.RATE_LIMITED, retry_after
+    if (isinstance(code, int) and (code >= 500 or code in (408, 409))) or \
+       type(e).__name__ in {"APIConnectionError", "APITimeoutError"} or \
+       isinstance(e, (ConnectionError, TimeoutError)):
+        return Failure.TRANSIENT, None
+    return Failure.OTHER, None
 
 
 def _strictify(schema: dict) -> dict:
@@ -45,17 +70,20 @@ def _strictify(schema: dict) -> dict:
     walk(schema)
     return schema
 
+
 class AllModelsFailedError(RuntimeError):
     def __init__(self, errors: list[tuple[str, BaseException]]):
         self.errors = errors
         detail = "; ".join(f"{name}: {type(e).__name__}: {e}" for name, e in errors)
         super().__init__(f"All {len(errors)} models failed. {detail}")
 
+
 class DecisionModel[C](ABC):          # Python 3.12+ generic syntax
     def __init__(self, client: C, model: str):
         self.client = client
         self.model = model
-        self._status = STATUS.AVAILABLE
+        self._available_at = 0.0
+        self._strikes = 0             # consecutive failures
 
     @abstractmethod
     def request(self, content: ContentType) -> str: ...
@@ -76,38 +104,56 @@ class DecisionModel[C](ABC):          # Python 3.12+ generic syntax
 
     @property
     def status(self) -> STATUS:
-        return self._status
+        if time.monotonic() >= self._available_at:
+            return STATUS.AVAILABLE
+        return STATUS.COOLING_DOWN
 
-    def setStatus(self, status: STATUS) -> None:
-        self._status = status
+    def record_success(self) -> None:
+        self._strikes = 0
+        self._available_at = 0.0
+
+    def record_failure(self, e: BaseException) -> None:
+        kind, retry_after = classify(e)
+        self._strikes += 1
+        if kind is Failure.RATE_LIMITED:
+            wait = retry_after or min(60 * 2 ** (self._strikes - 1), 3600)
+        elif kind is Failure.TRANSIENT:
+            wait = min(5 * 2 ** (self._strikes - 1), 300)
+        else:
+            # bad output / 400: don't punish until it keeps happening
+            wait = 300 if self._strikes >= 3 else 0
+        self._available_at = time.monotonic() + wait
+        log.warning("%s failed (%s, strike %d), cooldown %.0fs: %r",
+                    self.model, kind.name, self._strikes, wait, e)
+
 
 class UnifiedDecisionModel:
-    def __init__(self, models: list[DecisionModel]):
+    def __init__(self, models: list[DecisionModel], validate=None):
         self.models = models
+        self.validate = validate  # optional: callable(str) that raises if output is bad
+
+    def seconds_until_available(self) -> float:
+        now = time.monotonic()
+        return max(0.0, min(m._available_at for m in self.models) - now)
 
     def request(self, content: ContentType) -> str:
         errors: list[tuple[str, BaseException]] = []
-
         for mo in self.models:
-            if mo.status is STATUS.EXHAUSTED:
-                errors.append((mo.model, RuntimeError("skipped: exhausted")))
+            if mo.status is STATUS.COOLING_DOWN:
+                errors.append((mo.model, RuntimeError("skipped: cooling down")))
                 continue
-
             try:
                 res = mo.request(content)
+                if self.validate:
+                    self.validate(res)
             except Exception as e:
                 errors.append((mo.model, e))
-                # TODO: classify temporarily down vs exhausted.
-                # rn it sets it to exhausted, disabling model for the sesh
-                if mo.status is STATUS.AVAILABLE:
-                    mo.setStatus(STATUS.EXHAUSTED)
+                mo.record_failure(e)
                 continue
-
-            mo.setStatus(STATUS.AVAILABLE)  # recovered if it was down
+            mo.record_success()
             return res
-
         raise AllModelsFailedError(errors)
-                    
+
 
 class GenAIModel(DecisionModel[GenAIClient]):
     def __init__(self, client: GenAIClient, model: str):

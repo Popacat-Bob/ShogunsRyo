@@ -15,6 +15,7 @@ DEFAULTS = Path(__file__).parent / "config" / "defaults.toml"
 OFFSETS = Path(__file__).parent / "config" / "offsets.json"
 TEST_DIR = Path(__file__).parent / "test/"
 TEST_DIR_S = f"{TEST_DIR}"
+SAVE_DEBUG_IMAGES = False  # True = write test_nar/test_q/test_md*.png like before
 HEAD_RE = re.compile(r"^head:\s*(.+)$", re.I)
 HOUSES_RE = re.compile(r"(\d+)\s*houses", re.I)
 RYO_RE = re.compile(r"^(?:(?P<name>.+?)\s+)?(?P<color>[A-Za-z]+)\s+(?P<ryo>\d+)\s*Ryo$", re.I)
@@ -164,6 +165,8 @@ def parse_domains(pages: list[list[str]]) -> dict:
     for page in pages:
         fsm.feed_page(page)
     return fsm.domains
+
+
 class DocCore:
     def __init__(self, te: TextExtractor, path=DEFAULTS, offsets_path=OFFSETS):
         with open(path, "rb") as f:
@@ -188,9 +191,28 @@ class DocCore:
     def extractField(self, img: np.ndarray) -> str:
         return self.TE.extractFromImg(img).strip()
 
+    @staticmethod
+    def _split_lines(text: str) -> list[str]:
+        return [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+
     def _lines(self, img) -> list[str]:
-        text = self.extractField(self.SC.toArray(img))
-        return [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return self._split_lines(self.extractField(self.SC.toArray(img)))
+
+    def _shot(self, bbox, name: str):
+        if SAVE_DEBUG_IMAGES:
+            return self.SC.screenshot(bbox, o_dir=TEST_DIR_S, file_name=name)
+        return self.SC.screenshot(bbox)
+
+    def _lines_many(self, imgs: list) -> list[list[str]]:
+        """OCR several screenshots. Uses a batch method on TextExtractor if it has one
+        (extractManyFromImgs: list[np.ndarray] -> list[str]), else one call per image."""
+        arrays = [self.SC.toArray(i) for i in imgs]
+        batch = getattr(self.TE, "extractManyFromImgs", None)
+        if batch is not None:
+            texts = batch(arrays)
+        else:
+            texts = [self.TE.extractFromImg(a) for a in arrays]
+        return [self._split_lines(t) for t in texts]
 
     def isReadingDocs(self):
         vf_img = self.SC.screenshot(self.vf)
@@ -199,6 +221,8 @@ class DocCore:
     def getDocJson(self):
         print("INFO: Commenced doc analysis")
 
+        # ---- 1. capture everything (scrolling + screenshots, no OCR) ----
+        t0 = time.perf_counter()
         nar_img = q_img = None
         md_imgs = []
 
@@ -208,22 +232,36 @@ class DocCore:
 
             # narrative/questions don't scroll; capture once after the first scroll
             if i == 0:
-                nar_img = self.SC.screenshot(self.n_b, o_dir=TEST_DIR_S, file_name="test_nar")
-                q_img = self.SC.screenshot(self.q_b, o_dir=TEST_DIR_S, file_name="test_q")
+                nar_img = self._shot(self.n_b, "test_nar")
+                q_img = self._shot(self.q_b, "test_q")
 
-            md_imgs.append(
-                self.SC.screenshot(self.md_b, o_dir=TEST_DIR_S, file_name=f"test_md{i}")
-            )
+            md_imgs.append(self._shot(self.md_b, f"test_md{i}"))
+        t1 = time.perf_counter()
 
-        pages = [self._lines(img) for img in md_imgs]
+        # ---- 2. OCR everything in one go ----
+        all_lines = self._lines_many([nar_img, q_img, *md_imgs])
+        t2 = time.perf_counter()
 
-        return json.dumps(
+        narrative, questions, pages = all_lines[0], all_lines[1], all_lines[2:]
+
+        # ---- 3. parse ----
+        doc = json.dumps(
             {
-                "narrative": self._lines(nar_img),
+                "narrative": narrative,
                 "meta": pages[0],
                 "domains": parse_domains(pages),
-                "questions": self._lines(q_img),
+                "questions": questions,
             },
             indent=2,
             ensure_ascii=False,
         )
+        t3 = time.perf_counter()
+
+        n_img = 2 + len(md_imgs)
+        print(
+            f"DOC TIMING: capture {t1 - t0:.2f}s "
+            f"(of which scroll sleeps {self.scroll_delay * len(self.md_clicks):.2f}s) | "
+            f"ocr {t2 - t1:.2f}s for {n_img} images "
+            f"({(t2 - t1) / n_img:.2f}s each) | parse {t3 - t2:.2f}s"
+        )
+        return doc

@@ -1,7 +1,7 @@
 {
   "timing": {
     "step_delay": 0.2,
-    "cycle_delay": 6
+    "cycle_delay": 4
   },
   "keys": {
     "interact": "e"
