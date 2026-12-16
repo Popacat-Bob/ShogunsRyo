@@ -3,6 +3,7 @@ from enum import Enum
 import json
 import copy
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -42,7 +43,7 @@ def _classify(e: BaseException) -> tuple[STATUS, float]:
     if code == 429 or "429" in msg or "rate limit" in msg or "quota" in msg or "resource_exhausted" in msg:
         wait = getattr(e, "retry_after", None)  # the server may say how long to wait
         if isinstance(wait, (int, float)) and wait > 0:
-            return STATUS.EXHAUSTED, min(max(float(wait), 1.0), 300.0)
+            return STATUS.EXHAUSTED, min(max(float(wait), 1.0), 1800.0)   # e.g. a per-minute limit: seconds; a daily limit: up to 30 min per try
         return STATUS.EXHAUSTED, 90.0          # rate limited: try again in a minute or two
     if type(e) is RuntimeError:
         return STATUS.TEMPORARILY_DOWN, 0.0    # an empty/odd answer: use the next model this once
@@ -88,6 +89,7 @@ class DecisionModel[C](ABC):          # Python 3.12+ generic syntax
         self.model = model
         self._status = STATUS.AVAILABLE
         self._until = 0.0   # time.monotonic() when a cooldown ends
+        self.last_usage: dict = {}   # tokens of the last answer: {"in", "out", "total"}
 
     @abstractmethod
     def request(self, content: ContentType) -> str: ...
@@ -100,7 +102,7 @@ class DecisionModel[C](ABC):          # Python 3.12+ generic syntax
             case str():
                 return content
             case dict():
-                return json.dumps(content, indent=2)
+                return json.dumps(content, separators=(",", ":"), ensure_ascii=False)  # compact: no wasted whitespace tokens
             case _:
                 raise NotImplementedError(
                     f"Unhandled content type: {type(content).__name__}"
@@ -122,17 +124,37 @@ class DecisionModel[C](ABC):          # Python 3.12+ generic syntax
         return 0.0 if self.status is STATUS.AVAILABLE else max(0.0, self._until - time.monotonic())
 
 class UnifiedDecisionModel:
-    def __init__(self, models: list[DecisionModel]):
+    """
+    Tries the models and returns the first answer.
+
+    rotate: how many of the first models take turns. With rotate=3, request 1 starts at model 1,
+    request 2 at model 2, request 3 at model 3, request 4 at model 1 again... so every key's free
+    allowance (and per-minute limit) is used evenly instead of draining the first model and only then
+    moving on. Models after the first `rotate` are only tried when the others fail. None = all rotate.
+    """
+
+    def __init__(self, models: list[DecisionModel], rotate: int | None = None):
         self.models = models
+        self.rotate = len(models) if not rotate else max(1, min(rotate, len(models)))
+        self._next = 0
+        self.last_model: str = ""
+        self.last_usage: dict = {}
+
+    def _order(self) -> list[DecisionModel]:
+        pool, rest = self.models[: self.rotate], self.models[self.rotate:]
+        k = self._next % len(pool) if pool else 0
+        self._next += 1
+        return pool[k:] + pool[:k] + rest
 
     def request(self, content: ContentType) -> str:
         # If every model is resting, wait for the first one to recover instead of giving up
         # (MODEL_MAX_WAIT seconds, default 120). Giving up used to switch the whole bot off.
         give_up_at = time.monotonic() + float(os.environ.get("MODEL_MAX_WAIT", "120") or 0)
+        order = self._order()
         while True:
             errors: list[tuple[str, BaseException]] = []
 
-            for mo in self.models:
+            for mo in order:
                 if mo.status is not STATUS.AVAILABLE:
                     errors.append((mo.model, RuntimeError("skipped: cooling down")))
                     continue
@@ -150,6 +172,7 @@ class UnifiedDecisionModel:
                     continue
 
                 mo.setStatus(STATUS.AVAILABLE)  # recovered if it was down
+                self.last_model, self.last_usage = mo.model, dict(mo.last_usage or {})
                 return res
 
             waits = [mo.seconds_left() for mo in self.models if mo.seconds_left() != float("inf")]
@@ -159,7 +182,7 @@ class UnifiedDecisionModel:
                 time.sleep(pause)
                 continue
             raise AllModelsFailedError(errors)
-                    
+
 
 class GenAIModel(DecisionModel[GenAIClient]):
     def __init__(self, client: GenAIClient, model: str):
@@ -180,6 +203,12 @@ class GenAIModel(DecisionModel[GenAIClient]):
             contents=self._inputifyContent(content),
             config=self.config,
         )
+
+        u = getattr(res, "usage_metadata", None)
+        if u:
+            self.last_usage = {"in": int(getattr(u, "prompt_token_count", 0) or 0),
+                               "out": int((getattr(u, "candidates_token_count", 0) or 0) + (getattr(u, "thoughts_token_count", 0) or 0)),
+                               "total": int(getattr(u, "total_token_count", 0) or 0)}
 
         if res.prompt_feedback and res.prompt_feedback.block_reason:
             raise RuntimeError(f"Prompt blocked: {res.prompt_feedback.block_reason}")
@@ -283,8 +312,8 @@ class GroqModel(DecisionModel[GroqClient]):
         return choice.message.content
 
 
-class MistralHTTPError(Exception):
-    """An error reply from Mistral. status_code lets _classify() decide how long to rest."""
+class ChatHTTPError(Exception):
+    """An error reply from a chat API. status_code lets _classify() decide how long to rest."""
 
     def __init__(self, status_code: int, body: str, headers: dict | None = None):
         headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -300,34 +329,60 @@ class MistralHTTPError(Exception):
             self.retry_after = None
 
 
+MistralHTTPError = ChatHTTPError  # the old name
+
+
 _NOTES_INSTRUCTION = (
     '\n\nFor THIS reply only (this overrides the output rules above): the JSON object also has a "notes" key, '
     'listed first. In "notes", check each claim in one short sentence using the numbers you found '
-    '(under 70 words in total), then give claim1, claim2 and claim3 as booleans.'
+    '(under 70 words in total), then give claim1, claim2, claim3 and refer as booleans.'
 )
 
 
-class MistralModel(DecisionModel[None]):
+def _extract_json(text: str) -> dict | None:
+    """The JSON object in a model's reply, ignoring visible 'thinking', code fences and chatter around it."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S | re.I).strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        pass
+    a, b = text.find("{"), text.rfind("}")
+    if a != -1 and b > a:
+        try:
+            obj = json.loads(text[a:b + 1])
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+class ChatAPIModel(DecisionModel[None]):
     """
-    Mistral's chat API (https://api.mistral.ai/v1/chat/completions), called with the standard
-    library only, so no extra package is needed.
+    An OpenAI-style chat API (Mistral, Groq...), called with the standard library only.
 
-    It asks for strict JSON-schema output. If Mistral rejects that request shape (HTTP 400/422)
-    it falls back to plain "JSON mode", then to a plain request, and remembers what worked.
-    With notes=True the model first writes a short check of each claim (a "notes" field) and then
-    answers; that helps models that don't reason on their own, and the free allowance is huge.
+    It asks for the strictest JSON output the model supports and steps down when the API says it
+    doesn't: strict JSON schema -> plain JSON mode -> a plain request. Extra parameters the API
+    rejects (e.g. a reasoning setting) are dropped. What works is remembered.
+    With notes=True the model first writes a short check of each claim; useful for models that don't
+    reason on their own, when tokens are plentiful.
     """
 
-    URL = "https://api.mistral.ai/v1/chat/completions"
+    URL = ""
 
-    def __init__(self, api_key: str, model: str = "mistral-small-latest", notes: bool = True, timeout: float = 45.0):
+    def __init__(self, api_key: str, model: str, notes: bool = False, timeout: float = 45.0,
+                 max_tokens: int = 600, formats: list[str] | None = None, extra: dict | None = None):
         super().__init__(None, model)
         self._key = api_key
         self._notes = notes
         self._timeout = timeout
+        self._max_tokens = max_tokens
         self._system: str | None = None
         self._schema: dict | None = None
-        self._formats = ["json_schema", "json_object", "none"]  # tried in this order
+        self._formats = list(formats or ["json_schema", "json_object", "none"])  # tried in this order
+        self._extra = dict(extra or {})
         self.last_notes = ""
         self.last_headers: dict = {}   # rate-limit headers from the last good reply
 
@@ -359,7 +414,7 @@ class MistralModel(DecisionModel[None]):
                                      if "limit" in str(k).lower() or "remaining" in str(k).lower()}
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            raise MistralHTTPError(e.code, e.read().decode("utf-8", "replace"), dict(e.headers.items()) if e.headers else {}) from None
+            raise ChatHTTPError(e.code, e.read().decode("utf-8", "replace"), dict(e.headers.items()) if e.headers else {}) from None
 
     def request(self, content: ContentType) -> str:
         messages = []
@@ -368,26 +423,41 @@ class MistralModel(DecisionModel[None]):
         messages.append({"role": "user", "content": self._inputifyContent(content)})
 
         data = None
-        for fmt in list(self._formats):
-            body: dict = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": 600}
+        for _ in range(8):
+            fmt = self._formats[0]
+            body: dict = {"model": self.model, "messages": messages, "temperature": 0,
+                          "max_tokens": self._max_tokens, **self._extra}
             if fmt == "json_schema":
-                body["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {"name": "response", "schema": self._schema, "strict": True},
-                }
+                body["response_format"] = {"type": "json_schema",
+                                           "json_schema": {"name": "response", "schema": self._schema, "strict": True}}
             elif fmt == "json_object":
                 body["response_format"] = {"type": "json_object"}
             try:
                 data = self._post(body)
                 break
-            except MistralHTTPError as e:
-                if e.status_code in (400, 422) and fmt != "none":
-                    self._formats = self._formats[self._formats.index(fmt) + 1:]
-                    print(f"WARN: Mistral did not accept '{fmt}' output ({e}); trying a simpler request")
-                    continue
+            except ChatHTTPError as e:
+                if e.status_code in (400, 422):
+                    low = e.body.lower()
+                    if "json_validate_failed" in low or "failed to validate json" in low or "failed_generation" in low:
+                        # this one answer wasn't valid JSON: not a reason to change how we ask
+                        raise RuntimeError(f"{self.model} produced invalid JSON") from None
+                    dropped = [k for k in self._extra if k in low]
+                    if dropped:  # a parameter this model doesn't accept
+                        for k in dropped:
+                            self._extra.pop(k)
+                        print(f"WARN: {self.model} does not accept {dropped}; asking without it")
+                        continue
+                    if len(self._formats) > 1:
+                        bad = self._formats.pop(0)
+                        print(f"WARN: {self.model} did not accept '{bad}' output ({str(e)[:100]}); trying a simpler request")
+                        continue
                 raise
         if data is None:
-            raise RuntimeError("Mistral gave no usable reply")
+            raise RuntimeError(f"{self.model} gave no usable reply")
+
+        u = data.get("usage") or {}
+        self.last_usage = {"in": int(u.get("prompt_tokens") or 0), "out": int(u.get("completion_tokens") or 0),
+                           "total": int(u.get("total_tokens") or 0)}
 
         choices = data.get("choices") or []
         if not choices:
@@ -398,18 +468,49 @@ class MistralModel(DecisionModel[None]):
         text = (choice.get("message") or {}).get("content")
         if isinstance(text, list):  # some models return chunks
             text = "".join(c.get("text", "") for c in text if isinstance(c, dict))
-        text = (text or "").strip()
-        if text.startswith("```"):
-            text = text.strip("`").removeprefix("json").strip()
-        if not text:
-            raise RuntimeError("Empty response from model")
+        obj = _extract_json(text or "")
+        if obj is None:
+            raise RuntimeError(f"Reply was not the expected JSON: {(text or '')[:100]!r}")
         try:
-            obj = json.loads(text)
             claims = {k: obj[k] for k in ("claim1", "claim2", "claim3")}
-        except (ValueError, KeyError, TypeError):
-            raise RuntimeError(f"Reply was not the expected JSON: {text[:100]!r}") from None
+        except KeyError:
+            raise RuntimeError(f"Reply was not the expected JSON: {(text or '')[:100]!r}") from None
+        if "refer" in obj:
+            claims["refer"] = obj["refer"]
         for k, v in claims.items():  # JSON mode can return "true" as text
             if isinstance(v, str):
                 claims[k] = v.strip().lower() == "true"
         self.last_notes = str(obj.get("notes", ""))
         return json.dumps(claims)
+
+
+class MistralModel(ChatAPIModel):
+    URL = "https://api.mistral.ai/v1/chat/completions"
+
+    def __init__(self, api_key: str, model: str = "mistral-small-latest", notes: bool = True, timeout: float = 45.0):
+        super().__init__(api_key, model, notes=notes, timeout=timeout, max_tokens=600)
+
+
+class GroqChatModel(ChatAPIModel):
+    """
+    Groq (OpenAI-compatible endpoint). Settings per model family:
+      * gpt-oss-*   strict JSON schema; reasoning kept low (GROQ_REASONING = low/medium/high) because the
+                    thinking tokens are the biggest token cost and count against the 8,000 tokens/minute limit.
+      * qwen*       JSON mode (strict schemas aren't documented for it); thinking switched off
+                    (set GROQ_QWEN_THINKING=1 to leave it on). Any visible <think> text is ignored.
+    """
+    URL = "https://api.groq.com/openai/v1/chat/completions"
+
+    def __init__(self, api_key: str, model: str, timeout: float = 45.0):
+        oss = "gpt-oss" in model
+        extra: dict = {}
+        if oss:
+            effort = (os.environ.get("GROQ_REASONING") or "low").strip().lower()
+            if effort in ("low", "medium", "high"):
+                extra["reasoning_effort"] = effort
+        elif "qwen" in model and os.environ.get("GROQ_QWEN_THINKING", "").strip().lower() not in ("1", "true", "yes"):
+            extra["reasoning_effort"] = "none"
+        super().__init__(api_key, model, notes=False, timeout=timeout,
+                         max_tokens=1500 if oss else 800,
+                         formats=["json_schema", "json_object", "none"] if oss else ["json_object", "none"],
+                         extra=extra)

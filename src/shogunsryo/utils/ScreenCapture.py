@@ -4,7 +4,7 @@ import mss.tools
 import numpy as np
 
 from shogunsryo.ptypes.Generic import Dimensions, Bbox, RGB
-from shogunsryo.utils.Scale import SX, SY
+from shogunsryo.utils import Scale
 
 
 class _Shot:
@@ -34,10 +34,10 @@ class ScreenCapture:
     def _formatBboxToSCTReg(self, b: Bbox):
         # Bbox is in 1920x1080 reference coords; convert to real screen pixels.
         return {
-                'left': round(b.TopLeft.x * SX),
-                'top': round(b.TopLeft.y * SY),
-                'width': max(1, round(b.width * SX)),
-                'height': max(1, round(b.height * SY))
+                'left': round(b.TopLeft.x * Scale.SX),
+                'top': round(b.TopLeft.y * Scale.SY),
+                'width': max(1, round(b.width * Scale.SX)),
+                'height': max(1, round(b.height * Scale.SY))
                 }
 
     def toArray(self, shot: mss.ScreenShot) -> np.ndarray:
@@ -65,7 +65,7 @@ class ScreenCapture:
                 # Resize back to the reference size so the fixed crop offsets
                 # in DocCore keep lining up on any resolution.
                 arr = np.frombuffer(sc.bgra, dtype=np.uint8).reshape(sc.height, sc.width, 4)
-                interp = cv2.INTER_AREA if SX >= 1 else cv2.INTER_CUBIC
+                interp = cv2.INTER_AREA if Scale.SX >= 1 else cv2.INTER_CUBIC
                 sc = _Shot(cv2.resize(arr, (b.width, b.height), interpolation=interp))
             if o_dir: 
                 o_path = o_dir + '/' + file_name

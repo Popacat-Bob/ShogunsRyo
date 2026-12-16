@@ -37,41 +37,26 @@ from shogunsryo.utils.TextExtractor import TextExtractor
 from shogunsryo.utils.FastReader import FastReader
 from shogunsryo.utils import Boost
 from shogunsryo.DecisionModel import (
-    GenAIModel, GroqModel, MistralModel, GenAIClient, GroqClient, UnifiedDecisionModel,
+    GenAIModel, GroqChatModel, MistralModel, GenAIClient, UnifiedDecisionModel,
 )
 
 DEFAULT_INITIAL_PROMPT = """
-After this message you will only receive JSON data.
+You receive JSON about ONE letter sent to the Petitions Desk. Decide:
+1. Is each of the three "Claims" true?
+2. Is the request one that must be referred to the Shogun?
 
-In this JSON data, there is a "Claims" section. Verify whether each claim is true based on the rest of the JSON data.
+The data: "Letter" has From (the sender village), Intent, Body, and the seal: "Seal Color", "Seal Says It Is From", "Seal Village" (the village whose colour equals the seal colour, or "none") and "Seal Matches Sender". "Meta" has "Signed On" (a day), "Times Written" (0 = never) and "Today". "Villages" lists Color, Ryo (tax paid), Head and Houses for the villages that matter here, in the game's order.
 
-IMPORTANT:
-- Treat the JSON data as the source of truth.
-- Claims may contain OCR errors. Correct obvious OCR errors using the surrounding JSON data.
-- Do not interpret OCR mistakes literally when the intended value is obvious.
-- Use context clues and common sense when interpreting possible OCR errors.
-- Perform arithmetic explicitly when necessary.
-- For comparisons such as "X more than Y", calculate the difference from the relevant numeric fields.
-- A value of 0 means none/zero. For example, "Times Written": 0 means the person has NOT written this season.
-- For color/seal claims, compare the RGB arrays exactly.
-- Do not assume a claim is true merely because it sounds plausible.
-- Check every claim independently.
-- For seal claims, `Letter.Seal Color` identifies the seal shown on the letter.
-- Each domain's `Color` field identifies that domain's seal color.
-- To determine whether a seal belongs to a domain, compare the two RGB arrays exactly.
-- RGB colors between seals of the same color may not match, allow a tolerance of 5 for each RGB value 
-- `Letter.Seal Village` already names the village whose color matches the letter's seal ("none" if no village matches). Trust it for any claim about the seal.
-- Example: if `Letter.Seal Color` is [255, 120, 177] and `Market.Color` is [255, 255, 172], then "This seal belongs to The Market" is FALSE.
+Rules:
+- The records settle two claims. The third is about the red words in the letter: check it against Body.
+- The JSON is the truth. A claim is TRUE only if the data supports it, FALSE if the data contradicts it.
+- The text came from OCR: ignore small typos and fix obvious ones from context.
+- Seal claims: use "Seal Village". Ignore capital letters in colour words.
+- Do arithmetic carefully. "The next village" is the one listed after the sender in "Villages".
+- Judge each claim on its own. A claim is not true just because it sounds plausible.
+- refer = true if the request is too big for you: freeing a prisoner, changing the tax rate, punishing a samurai, seeing the Shogun, or any other matter only the Shogun can decide (sentences, borders, appointments, carrying a sword). refer = false for ordinary help: cancelling or reducing one village's tax, repairs, a permit, digging a well.
 
-Once you have determined the answers, send ONLY a JSON object with the keys claim1, claim2, and claim3:
-
-1. A Boolean corresponding to the first claim.
-2. A Boolean corresponding to the second claim.
-3. A Boolean corresponding to the third claim.
-
-Do NOT determine a verdict. The program will determine the verdict separately.
-
-Do not include any explanation, markdown, code fences, or additional text.
+Reply with ONLY a JSON object: claim1, claim2, claim3, refer (booleans).
 """
 
 
@@ -81,26 +66,25 @@ SCHEMA = {
         "claim1": {"type": "boolean"},
         "claim2": {"type": "boolean"},
         "claim3": {"type": "boolean"},
+        "refer": {"type": "boolean"},
     },
-    "required": [
-        "claim1",
-        "claim2",
-        "claim3",
-    ],
+    "required": ["claim1", "claim2", "claim3", "refer"],
 }
 
 
+# A request containing one of these words is "too big for you" and gets Refer (when all 3 claims are true).
+# The model also decides this itself ("refer"); either one is enough.
 REFER_INTENTS = {
-    "wants a samurai punished",
-    "wants a death sentence lifted",
-    "wants to visit the shogun",
-    "wants to speak to the shogun",
-    "wants the tax rate changed",
-    "wants a prisoner set free",
-    "wants a domain boundary restored",
-    "wants leave to carry a sword",
-    "wants a priest appointed to the temple",
+    "prisoner",
+    "punish",
+    "shogun",
+    "tax rate",
+    "sentence",
+    "boundary",
+    "sword",
+    "priest",
 }
+
 
 def build_ocr() -> PaddleOCR:
     """
@@ -135,24 +119,24 @@ def build_ocr() -> PaddleOCR:
 
 def build_models() -> list:
     """
-    The language models, tried in order; the next one takes over when one is rate limited.
-    Every Groq model has its own daily allowance, so listing two gives twice the free tokens.
+    The language models. Each has its own free allowance and per-minute limit, so they take turns
+    (see UnifiedDecisionModel); when one is rate limited the others carry on and it comes back later.
 
-      GROQ_MODELS     default "openai/gpt-oss-120b,openai/gpt-oss-20b"
-      MISTRAL_MODELS  default "ministral-8b-latest,open-mistral-nemo"  (the two that work on the free plan;
-                      mistral-small/medium/large are not available on it)
+      GROQ_MODELS     default "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b"  (all free on Groq,
+                      each 200,000 tokens/day and 8,000 tokens/minute, one key)
       GEMINI_MODEL    default "gemini-3.5-flash-lite"
-      MODEL_ORDER     default "groq,gemini,mistral": the strongest models first, and the Mistral
-                      free models (a huge allowance) as the safety net that keeps it running
+      MISTRAL_MODELS  default "ministral-8b-latest,open-mistral-nemo"  (the two that work on the free plan)
+      MODEL_ORDER     default "groq,gemini,mistral" (the order models are listed in, and tried when others fail)
+      MODEL_ROTATE    default "all": every model takes turns. A number N makes only the first N take turns and
+                      keeps the rest as a safety net (e.g. 4 keeps the two small Mistral models in reserve).
 
     A model whose API key is missing is skipped.
     """
     groups: dict[str, list] = {"groq": [], "mistral": [], "gemini": []}
     if os.environ.get("GROQ_API_KEY"):
-        client = GroqClient()
-        for name in os.environ.get("GROQ_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(","):
+        for name in os.environ.get("GROQ_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b").split(","):
             if name.strip():
-                groups["groq"].append(GroqModel(client=client, model=name.strip()))
+                groups["groq"].append(GroqChatModel(os.environ["GROQ_API_KEY"], name.strip()))
     else:
         print("INFO: no GROQ_API_KEY, so Groq is skipped")
     if os.environ.get("MISTRAL_API_KEY"):
@@ -178,8 +162,19 @@ def build_models() -> list:
 
     for m in models:
         m.setSystemRules(prompt=DEFAULT_INITIAL_PROMPT, schema=SCHEMA)
-    print("INFO: Models in order: " + "  ->  ".join(m.model for m in models))
+    print("INFO: Models: " + "  |  ".join(m.model for m in models))
     return models
+
+
+def rotation_size(n_models: int) -> int:
+    """MODEL_ROTATE: 'all' (default) or a number."""
+    v = (os.environ.get("MODEL_ROTATE") or "all").strip().lower()
+    if v == "all":
+        return n_models
+    try:
+        return max(1, min(int(v), n_models))
+    except ValueError:
+        return n_models
 
 
 def main():
@@ -191,25 +186,13 @@ def main():
     te = TextExtractor(ocr)
     dc = DocCore(te=te)
 
-    # Optional speed-up, OFF by default (OCR_FAST=1 to try it). See utils/FastReader.py.
+    # Batched reading of the one-line boxes (OCR_FAST=1, on in run.bat). See utils/FastReader.py.
     if os.environ.get("OCR_FAST", "0").strip().lower() in ("1", "true", "yes"):
-        fast = FastReader.create(te, ocr, getattr(ocr, "device_str", "cpu"))
-        if fast:
-            fast.install(dc)
+        dc.fast = FastReader.create(te, ocr, getattr(ocr, "device_str", "cpu"))
 
-    # Show how long reading each letter takes (SHOW_TIMING=0 hides it). Does not change anything.
-    if os.environ.get("SHOW_TIMING", "1").strip().lower() not in ("0", "false", "no"):
-        _read_letter = dc._extractFText
-
-        def _timed(*args, **kwargs):
-            t0 = time.perf_counter()
-            result = _read_letter(*args, **kwargs)
-            print(f"INFO: OCR read the letter in {time.perf_counter() - t0:.1f}s")
-            return result
-
-        dc._extractFText = _timed
-
-    umoz = UnifiedDecisionModel(models=build_models())
+    models = build_models()
+    umoz = UnifiedDecisionModel(models=models, rotate=rotation_size(len(models)))
+    print(f"INFO: the first {umoz.rotate} of {len(models)} models take turns")
 
     control = Controller(
         dc=dc,

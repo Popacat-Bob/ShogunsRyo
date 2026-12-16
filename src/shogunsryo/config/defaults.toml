@@ -1,15 +1,37 @@
+# Layout of the "Petitions Desk" screen (game version 2.16.9: the desk with the banner on the left), measured on a
+# 1920x1080 screen. Boxes are [x0, y0, x1, y1], points are [x, y], all in 1920x1080 pixels (Scale.py maps them to
+# other screen sizes). The GUI's Coordinates tab edits this file.
+
 [Screen]
 resolution = [1920, 1080]
-aspect_ratio = [16, 9]
 
-[Frames]
-verify_frame = [392, 229, 525, 259]
-narrative = [380, 312, 918, 656]
-misc_details = [975, 361, 1537, 707]
-questions = [389, 721, 747, 822]
-result = [1268, 676, 1523, 698]
+[Boxes]
+title        = [515, 258, 740, 300]    # "Petitions Desk" (dark text on paper, next to the black banner)
+banner       = [462, 250, 510, 380]    # the black banner on the left: dark on a letter screen
+letter_no    = [520, 300, 600, 320]    # "Letter 2"
+from         = [548, 381, 800, 407]    # "From The Western Village"
+intent       = [548, 409, 770, 433]    # "Wants the tax rate changed"
+body         = [548, 463, 910, 598]    # the letter text (several lines)
+seal_caption = [600, 608, 872, 654]    # "Orange seal, from the head of The Western Village" (wraps to 2 lines)
+panel        = [956, 398, 1442, 543]   # the scrolling records list (what is visible)
+claim1       = [956, 570, 1335, 612]   # a claim can wrap to 2 lines
+claim2       = [956, 626, 1335, 668]
+claim3       = [956, 682, 1335, 724]
+status_left  = [944, 738, 1340, 778]   # "Mark each claim true or false..." / the result text
+status_right = [1335, 736, 1470, 780]
+start_button = [1201, 771, 1393, 822]  # (the old start screen's Start button; not seen in this game version yet)
+start_inner  = [1215, 780, 1380, 815]
+modal        = [420, 240, 1500, 840]   # the whole dialog (saved as a picture for debugging)
 
 [Points]
-start_button = [1408, 857]
-
-
+scroll_at = [1100, 470]               # mouse position for scrolling the records list
+seal_dot  = [572, 631]
+claim_y   = [584, 640, 696]           # vertical centre of the true/false icons of the three claims
+false_x   = 1425                      # the X icon
+true_x    = 1360                      # the circle icon
+grant     = [604, 706]                # the three seals
+deny      = [740, 706]
+refer     = [876, 706]
+start     = [1297, 797]               # the old start screen's Start button (not seen in this game version yet)
+binding_x = 1203                      # the dashed binding down the middle of the records book (removed before reading)
+binding_w = 20                        # how wide a strip around it is removed; 0 = leave it

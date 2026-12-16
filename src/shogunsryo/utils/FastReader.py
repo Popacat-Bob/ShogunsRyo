@@ -5,12 +5,9 @@ A letter needs ~27 OCR reads, one at a time. Each one is a separate trip to the 
 game is rendering on the same GPU every trip has to wait its turn. That is what makes a letter
 take 30+ seconds while the same reads take under a second with the game closed.
 
-How this works, without touching DocCore:
-  1. Run the author's DocCore._extractFText once, but hand every crop to a recorder instead of the
-     OCR. (DocCore never looks at what the OCR returns while building the data, so this is safe.)
-  2. Read all the one-line crops in ONE batch with the recognition model the author's pipeline
-     already uses.
-  3. Run DocCore._extractFText again, this time returning the texts read in step 2.
+How it is used: DocCore collects the crops of one letter (From, intent, caption, the claims...) and
+calls read_all() once. All the one-line crops are read in ONE batch with the recognition model the
+pipeline already uses; everything else goes to the normal reader.
 
 Safety nets: a crop that is tall (the letter body), or that the recognition model is not
 confident about (below MIN_SCORE), or that comes back empty, is read by the author's own full
@@ -120,35 +117,3 @@ class FastReader:
                 again += 1
         self.last = f"OCR fast: {confident} read in one batch, {again} read the normal way"
         return [o or "" for o in out]
-
-    def install(self, doc_core) -> None:
-        """Replace doc_core._extractFText with a version that reads all crops in one batch."""
-        original = doc_core._extractFText
-        te = self.te
-        reader = self
-
-        def batched(md0, md1, nar, q):
-            real = te.extractFromImg                      # the author's bound method
-            try:
-                # pass 1: collect the crops
-                crops: list[np.ndarray] = []
-                te.extractFromImg = lambda img, *a, **k: (crops.append(img), "")[1]
-                try:
-                    original(md0, md1, nar, q)
-                finally:
-                    te.__dict__.pop("extractFromImg", None)
-                texts = reader.read_all(crops, real)
-                print(f"INFO: {reader.last}")
-                # pass 2: build the real data, handing back the texts in the same order
-                it = iter(texts)
-                te.extractFromImg = lambda img, *a, **k: next(it)
-                try:
-                    return original(md0, md1, nar, q)
-                finally:
-                    te.__dict__.pop("extractFromImg", None)
-            except Exception as e:                        # anything odd: do exactly what the author's code does
-                te.__dict__.pop("extractFromImg", None)
-                print(f"WARN: OCR_FAST failed ({type(e).__name__}: {str(e)[:100]}); reading normally this letter")
-                return original(md0, md1, nar, q)
-
-        doc_core._extractFText = batched

@@ -7,7 +7,7 @@ from pynput.keyboard import Controller as KController, Key, KeyCode
 from pynput.mouse import Controller as MController, Button
 
 from shogunsryo.ptypes.Generic import Coords
-from shogunsryo.utils.Scale import SX, SY
+from shogunsryo.utils import Scale
 
 IS_WINDOWS = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
@@ -113,7 +113,7 @@ class PC:
     @staticmethod
     def _to_screen(c: Coords) -> tuple[int, int]:
         '''Map a 1920x1080 reference coordinate to the real screen.'''
-        return round(c.x * SX), round(c.y * SY)
+        return round(c.x * Scale.SX), round(c.y * Scale.SY)
 
     def _delta(self, target: Coords) -> tuple[int, int]:
         x, y = self.mouse.position
