@@ -9,6 +9,7 @@ authors = [
 # PaddlePaddle 3.2.0 has Windows wheels for Python 3.12 only (of the versions we use)
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "customtkinter>=5.2.2",
     "google-genai>=2.28.0",
     "groq>=1.7.0",
     "mouseinfo>=0.1.3",

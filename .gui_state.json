@@ -1,0 +1,8 @@
+{
+ "dry_run": false,
+ "confirm": false,
+ "safe_mode": false,
+ "force_display": true,
+ "watchdog_seconds": 30.0,
+ "verified_hash": ""
+}

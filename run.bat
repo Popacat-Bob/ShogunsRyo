@@ -35,12 +35,20 @@ if not exist ".env" (
 set MOUSE_SPEED=fast
 :: OCR device: auto = GPU if it works, otherwise CPU. Use cpu to force the CPU.
 set OCR_DEVICE=auto
-:: Speed: 1 = read a letter's fields in one batch instead of 27 separate trips to the GPU.
-:: On the test letter it read text and faint digits better than the original way, and took 0.5 s instead of 1.6 s.
-:: 0 = exactly like the original.
+:: Speed: 1 = read the one-line boxes of a letter (From, intent, claims...) in one batch. 0 = one by one.
 set OCR_FAST=1
+:: Records list: the program measures how far one wheel notch scrolls it and steps accordingly.
+:: If it ever misreads the list, force a step by removing the :: below (notches per step).
+:: set RECORDS_SCROLL_STEP=3
 :: Boost: stops Windows slowing this program down while the game is in front. 0 = off.
 set BOOST=1
+:: Tokens: how hard the Groq GPT-OSS models think (low / medium / high). low costs far fewer tokens.
+set GROQ_REASONING=low
+:: The models take turns so every free allowance is used evenly. all = every model takes turns;
+:: a number N = only the first N take turns and the rest are a reserve (4 keeps the small Mistral models in reserve).
+set MODEL_ROTATE=all
+:: Only the villages a letter can be about are sent to the model. Remove the :: to send all six.
+:: set SEND_ALL_VILLAGES=1
 
 echo.
 echo Starting... (first run installs packages and can take a few minutes)
